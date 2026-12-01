@@ -425,24 +425,19 @@ exports.submitAssignment = async (req, res) => {
             return res.status(400).json({ message: "Enter a reply or attach a submission file" });
         }
 
+        // Preflight checks avoid uploading a file when the request is already invalid.
         const assignment = await Assignment.findByPk(assignmentId);
         if (!assignment) {
             await discardUpload(req.file);
             return res.status(404).json({ message: "Assignment not found" });
         }
-
         const enrolled = await Enrollment.findOne({
-            where: {
-                studentId: req.user.id,
-                courseId: assignment.courseId
-            }
+            where: { studentId: req.user.id, courseId: assignment.courseId }
         });
-
         if (!enrolled) {
             await discardUpload(req.file);
             return res.status(403).json({ message: "Enroll in the course first" });
         }
-
         if (Date.now() > new Date(assignment.dueDate).getTime()) {
             await discardUpload(req.file);
             return res.status(409).json({ message: "You cannot submit this assignment after its due date. Contact your lecturer if the deadline needs to be extended." });
@@ -454,14 +449,54 @@ exports.submitAssignment = async (req, res) => {
             await discardUpload(req.file);
             return res.status(409).json({ message: "You have already submitted this assignment." });
         }
+
         uploadedFile = await materialUpload(req.file, req.body, req.user.id);
-        await Submission.create({
-            studentId: req.user.id,
-            assignmentId,
-            fileUrl: uploadedFile?.fileUrl || null,
-            fileName: uploadedFile?.fileName || null,
-            answerText: answerText?.trim() || null
+
+        // Lock the parent assignment row so simultaneous requests (including requests
+        // handled by different serverless instances) serialize before the final
+        // duplicate check and insert. A process-local mutex would not be sufficient.
+        const outcome = await sequelize.transaction(async (transaction) => {
+            const lockedAssignment = await Assignment.findByPk(assignmentId, {
+                transaction,
+                lock: transaction.LOCK.UPDATE
+            });
+            if (!lockedAssignment) return { status: 404, message: "Assignment not found" };
+
+            const currentEnrollment = await Enrollment.findOne({
+                where: { studentId: req.user.id, courseId: lockedAssignment.courseId },
+                transaction
+            });
+            if (!currentEnrollment) return { status: 403, message: "Enroll in the course first" };
+            if (Date.now() > new Date(lockedAssignment.dueDate).getTime()) {
+                return {
+                    status: 409,
+                    message: "You cannot submit this assignment after its due date. Contact your lecturer if the deadline needs to be extended."
+                };
+            }
+
+            const duplicate = await Submission.findOne({
+                where: { assignmentId: lockedAssignment.id, studentId: req.user.id },
+                transaction
+            });
+            if (duplicate) {
+                return { status: 409, message: "You have already submitted this assignment." };
+            }
+
+            const submission = await Submission.create({
+                studentId: req.user.id,
+                assignmentId: lockedAssignment.id,
+                fileUrl: uploadedFile?.fileUrl || null,
+                fileName: uploadedFile?.fileName || null,
+                answerText: answerText?.trim() || null
+            }, { transaction });
+            return { submission };
         });
+
+        if (outcome.status) {
+            await discardUpload(req.file);
+            if (uploadedFile && !req.file) await removeStoredUpload(uploadedFile.fileUrl);
+            return res.status(outcome.status).json({ message: outcome.message });
+        }
 
         res.status(201).json({ message: "Assignment submitted successfully" });
 
