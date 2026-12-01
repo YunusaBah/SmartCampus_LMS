@@ -127,11 +127,18 @@ test("rejects an empty assignment reply when no file is attached", async () => {
 test("rechecks submission uniqueness while holding the assignment row lock", async () => {
     let submissionCreated = false;
     let duplicateChecks = 0;
-    Assignment.findByPk = async () => ({
-        id: 4,
-        courseId: 2,
-        dueDate: new Date(Date.now() + 60_000)
-    });
+    let lockedAssignmentRead = false;
+    Assignment.findByPk = async (_id, options = {}) => {
+        if (options.transaction) {
+            assert.equal(options.lock, "UPDATE");
+            lockedAssignmentRead = true;
+        }
+        return {
+            id: 4,
+            courseId: 2,
+            dueDate: new Date(Date.now() + 60_000)
+        };
+    };
     Enrollment.findOne = async () => ({ studentId: 8, courseId: 2 });
     Submission.findOne = async () => {
         duplicateChecks += 1;
@@ -161,6 +168,7 @@ test("rechecks submission uniqueness while holding the assignment row lock", asy
     assert.equal(response.statusCode, 409);
     assert.match(response.body.message, /already submitted/i);
     assert.equal(duplicateChecks, 2);
+    assert.equal(lockedAssignmentRead, true);
     assert.equal(submissionCreated, false);
 });
 
