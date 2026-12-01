@@ -36,6 +36,9 @@ jobs:
       - name: Install backend dependencies
         run: npm ci --prefix backend
 
+      - name: Audit backend dependencies
+        run: npm audit --prefix backend --audit-level=high
+
       - name: Run backend tests
         run: npm test --prefix backend
 
@@ -58,6 +61,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: npm ci --prefix frontend
+
+      - name: Audit frontend dependencies
+        run: npm audit --prefix frontend --audit-level=high
 
       - name: Lint frontend
         run: npm run lint --prefix frontend
