@@ -113,8 +113,6 @@ the same services.
 | `VITE_SUPABASE_ANON_KEY` | Public Supabase anon/publishable key for browser chat Realtime |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Optional SMTP delivery for feedback and collaboration emails |
 | `FEEDBACK_RECIPIENT_EMAIL`, `COLLABORATION_RECIPIENT_EMAIL` | Optional destinations for those emails |
-| `OPENAI_API_KEY` | Optional; only needed for the AI assistant |
-| `VITE_ENABLE_AI_ASSISTANT` | Set to `true` to show the AI assistant button; leave `false` until `OPENAI_API_KEY` is configured |
 | `TENOR_API_KEY` | Optional; only needed for chat GIF/sticker search |
 
 `PORT` is managed by Vercel and is not required. Do not set `VITE_API_URL` for
