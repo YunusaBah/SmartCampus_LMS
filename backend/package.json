@@ -19,7 +19,6 @@
     "node": ">=24.7.0"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.98.0",
     "@supabase/server": "^1.9.2",
     "@supabase/supabase-js": "^2.118.0",
     "adm-zip": "^0.6.1",
