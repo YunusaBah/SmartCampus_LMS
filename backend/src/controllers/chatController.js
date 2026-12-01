@@ -946,13 +946,15 @@ exports.streamEvents = async (req, res, next) => {
             return;
         }
         const courseIds = await enrolledCourseIds(req.user.id);
-        res.status(200);
         res.set({
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache, no-transform",
             Connection: "keep-alive",
             "X-Accel-Buffering": "no"
         });
+        if (!chatRealtime.canSubscribe(req.user.id)) {
+            return res.status(429).json({ message: "Too many active chat streams. Close another chat connection and try again." });
+        }
         res.flushHeaders();
         const unsubscribe = chatRealtime.subscribe({
             userId: req.user.id,
