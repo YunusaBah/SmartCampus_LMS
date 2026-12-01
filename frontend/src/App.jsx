@@ -166,7 +166,7 @@ function App() {
                             </RoleRoute>
                         } />
                         <Route path="settings" element={<Settings theme={theme} setTheme={setTheme} />} />
-                        <Route path="settings/privacy" element={<PrivacyDashboard />} />
+                        <Route path="settings/storage" element={<Settings theme={theme} setTheme={setTheme} />} />
                         <Route path="help-feedback" element={
                             <RoleRoute roles={["student", "lecturer"]}>
                                 <HelpFeedback />

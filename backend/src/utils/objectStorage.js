@@ -15,6 +15,7 @@ const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 const { Op } = require("sequelize");
 const { sequelize } = require("../config/db");
 const validateMaterialFile = require("./validateMaterialFile");
+const StorageUploadReservation = require("../models/StorageUploadReservation");
 
 const supabaseBucket = process.env.SUPABASE_STORAGE_BUCKET || "smartcampus-files";
 const configuredLimit = (name, defaultValue) => {
@@ -91,51 +92,33 @@ const getSupabaseClient = () => {
     }
     return supabaseClient;
 };
-const getS3Client = () => {
-    if (!r2Configured()) throw new Error("Cloudflare R2 is not configured on the backend.");
-    if (!s3Client) {
-        s3Client = new S3Client({
-            region: "auto",
-            endpoint: process.env.R2_ENDPOINT ||
-                `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
-            credentials: {
-                accessKeyId: process.env.R2_ACCESS_KEY_ID,
-                secretAccessKey: process.env.R2_SECRET_ACCESS_KEY
-            }
-        });
-    }
-    return s3Client;
-};
-const isConfigured = () => selectedProvider() === "r2"
-    ? r2Configured()
-    : Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
-const checkHealth = async () => {
-    const provider = selectedProvider();
-    if (provider === "r2") {
-        await getS3Client().send(new HeadBucketCommand({ Bucket: bucketForProvider(provider) }));
-        return;
-    }
-    const { error } = await getSupabaseClient().storage.from(supabaseBucket).list("", { limit: 1 });
-    if (error) throw new Error(`Supabase Storage health check failed: ${error.message}`);
-};
-const validateStorageKey = (key, userId) => Number.isSafeInteger(Number(userId)) &&
-    Number(userId) > 0 &&
-    typeof key === "string" &&
-    key.length <= 512 &&
-    (
-        new RegExp(`^${userId}/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.[a-z0-9]{1,10}$`, "i").test(key) ||
-        new RegExp(`^staging/${userId}/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.[a-z0-9]{1,10}$`, "i").test(key)
-    );
-const contentKeyForHash = (hash) => `objects/${hash.slice(0, 2)}/${hash}`;
-const sha256ForBuffer = (buffer) => crypto.createHash("sha256").update(buffer).digest("hex");
-const bucketForProvider = (provider) => provider === "r2"
-    ? process.env.R2_BUCKET_NAME
-    : supabaseBucket;
 
-const signUpload = async ({ userId, fileName, fileSize, purpose, mediaType }) => {
-    if (!Number.isSafeInteger(Number(userId)) || Number(userId) < 1) {
-        throw new Error("A valid file owner is required.");
+const findValidUploadReservation = async ({ userId, key, actualSize, fileLabel }) => {
+    const reservation = await StorageUploadReservation.findOne({
+        where: { userId, objectKey: key, status: "pending" },
+        attributes: ["sizeBytes", "expiresAt"]
+    });
+    const expiry = reservation?.expiresAt ? new Date(reservation.expiresAt).getTime() : 0;
+    if (!reservation || !Number.isFinite(expiry) || expiry <= Date.now()) {
+        const error = new Error(`The uploaded ${fileLabel} does not have a valid, unexpired storage reservation.`);
+        error.code = "STORAGE_UPLOAD_RESERVATION_INVALID";
+        throw error;
     }
+    if (!Number.isSafeInteger(Number(reservation.sizeBytes)) ||
+        Number(reservation.sizeBytes) !== actualSize) {
+        const error = new Error(`The uploaded ${fileLabel} size does not match the size reserved before upload.`);
+        error.code = "STORAGE_UPLOAD_SIZE_MISMATCH";
+        throw error;
+    }
+    return reservation;
+};
+
+const validateStorageKey = (key, userId) => typeof key === "string" &&
+    key.length <= 160 &&
+    key.startsWith(`${userId}/`) &&
+    /^[1-9]\d*\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[a-z0-9]{1,10}$/i.test(key);
+
+const signUpload = async ({ userId, fileName, fileSize, purpose, mediaType, beforeSign, onSignFailure }) => {
     if (typeof fileName !== "string" || fileName.length > 255 || /[\u0000-\u001f\u007f]/.test(fileName)) {
         throw new Error("Choose a valid file name.");
     }
@@ -176,22 +159,26 @@ const signUpload = async ({ userId, fileName, fileSize, purpose, mediaType }) =>
         throw new Error(`Files must be ${maxSize / 1024 / 1024} MB or smaller.`);
     }
 
-    const provider = selectedProvider();
-    const key = `staging/${userId}/${crypto.randomUUID()}${storageExtension}`;
-    if (provider === "r2") {
-        const command = new PutObjectCommand({
-            Bucket: bucketForProvider(provider),
-            Key: key,
-            ContentType: contentType,
-            ContentLength: fileSize
-        });
-        const uploadUrl = await getSignedUrl(getS3Client(), command, { expiresIn: 60 });
-        return { provider, key, uploadUrl, method: "PUT", headers: { "Content-Type": contentType }, contentType };
+    const key = `${userId}/${crypto.randomUUID()}${storageExtension}`;
+    if (beforeSign) {
+        await beforeSign({ userId, objectKey: key, sizeBytes: fileSize, purpose });
     }
-    const { data, error } = await getSupabaseClient().storage.from(supabaseBucket)
-        .createSignedUploadUrl(key, { upsert: false });
-    if (error) throw new Error(`Unable to prepare file upload: ${error.message}`);
-    return { provider, bucket: supabaseBucket, key, token: data.token, contentType };
+
+    try {
+        const { data, error } = await getClient().storage.from(bucketName)
+            .createSignedUploadUrl(key, { upsert: false });
+        if (error) throw new Error(`Unable to prepare file upload: ${error.message}`);
+        return { bucket: bucketName, key, token: data.token, contentType };
+    } catch (error) {
+        if (onSignFailure) {
+            try {
+                await onSignFailure({ objectKey: key });
+            } catch (cleanupError) {
+                console.error("Failed to release unused storage reservation:", cleanupError.message);
+            }
+        }
+        throw error;
+    }
 };
 
 const mediaTypeFromName = (fileName, mediaType) => {
@@ -458,22 +445,22 @@ const resolveMaterialUpload = async (body, userId) => {
             (body.fileSize !== undefined && Number(body.fileSize) !== staged.length)) {
             throw new Error("The uploaded file size did not match the selected file or exceeded the limit.");
         }
-        const metadata = await validateMaterialFile({
-            buffer: staged,
-            originalname: fileName,
-            size: staged.length
-        });
-        if (body.purpose === "question-import") {
-            return {
-                fileName,
-                mimeType: metadata.mimeType,
-                fileSize: metadata.fileSize,
-                buffer: staged
-            };
-        }
-        return await finalizeStagedFile({
-            key,
+        await findValidUploadReservation({
             userId,
+            key,
+            actualSize: buffer.length,
+            fileLabel: "file"
+        });
+        const metadata = await validateMaterialFile({ buffer, originalname: fileName, size: buffer.length });
+        const [activated] = await StorageUploadReservation.update(
+            { status: "active", expiresAt: null, sizeBytes: metadata.fileSize, reservedBytes: metadata.fileSize },
+            { where: { userId, objectKey: key, status: "pending" } }
+        );
+        if (!activated) {
+            throw new Error("The uploaded file reservation could not be confirmed.");
+        }
+        return {
+            fileUrl: `/uploads/${key}`,
             fileName,
             fileSize: staged.length,
             contentType: metadata.mimeType,
@@ -500,6 +487,12 @@ const resolveChatUpload = async (body, userId) => {
     if (body.mediaType === "file" && isDangerousChatFile(fileName)) {
         throw new Error("Unsupported chat attachment format.");
     }
+    await findValidUploadReservation({
+        userId,
+        key,
+        actualSize: buffer.length,
+        fileLabel: "attachment"
+    });
     const type = mediaTypeFromName(fileName, body.mediaType) || "application/octet-stream";
     let stagedBuffer;
     if (body.mediaType === "file" || body.mediaType === "voice") {
@@ -578,311 +571,9 @@ const signedDownloadUrl = async (key, fileName, disposition = "attachment") => {
 };
 
 const remove = async (key) => {
-    const storedFile = await getStoredFileByKey(key);
-    if (storedFile) {
-        const FileReference = require("../models/FileReference");
-        const referenceCount = await FileReference.count({ where: { fileId: storedFile.id } });
-        if (referenceCount === 0) {
-            await storedFile.update({ status: "pending_delete", unreferencedAt: new Date() });
-        }
-        return;
-    }
-    if (!key.startsWith("staging/")) return;
-    const provider = selectedProvider();
-    await removeObject({ key, provider, bucket: bucketForProvider(provider) });
-};
-
-const listAllFiles = async () => {
-    const provider = selectedProvider();
-    if (provider === "r2") {
-        const keys = [];
-        let continuationToken;
-        do {
-            const result = await getS3Client().send(new ListObjectsV2Command({
-                Bucket: bucketForProvider(provider),
-                ContinuationToken: continuationToken
-            }));
-            keys.push(...(result.Contents || []).map((object) => object.Key).filter(Boolean));
-            continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
-        } while (continuationToken);
-        return keys;
-    }
-    const bucket = getSupabaseClient().storage.from(supabaseBucket);
-    const keys = [];
-    const visit = async (prefix = "") => {
-        let offset = 0;
-        const pageSize = 100;
-        while (true) {
-            const { data, error } = await bucket.list(prefix, {
-                limit: pageSize,
-                offset,
-                sortBy: { column: "name", order: "asc" }
-            });
-            if (error) throw new Error(`Unable to enumerate stored files: ${error.message}`);
-            for (const entry of data || []) {
-                const key = prefix ? `${prefix}/${entry.name}` : entry.name;
-                if (entry.id == null && entry.metadata == null) await visit(key);
-                else keys.push(key);
-            }
-            if (!data || data.length < pageSize) break;
-            offset += data.length;
-        }
-    };
-    await visit();
-    return keys;
-};
-
-const visitStoredObjects = async (visitor, pageSize = 500) => {
-    const provider = selectedProvider();
-    if (provider === "r2") {
-        let continuationToken;
-        let totalObjectCount = 0;
-        do {
-            const result = await getS3Client().send(new ListObjectsV2Command({
-                Bucket: bucketForProvider(provider),
-                MaxKeys: pageSize,
-                ContinuationToken: continuationToken
-            }));
-            const keys = (result.Contents || []).map((object) => object.Key).filter(Boolean);
-            totalObjectCount += keys.length;
-            await visitor(keys);
-            continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;
-        } while (continuationToken);
-        return totalObjectCount;
-    }
-
-    const bucket = getSupabaseClient().storage.from(supabaseBucket);
-    let totalObjectCount = 0;
-    const visit = async (prefix = "") => {
-        let offset = 0;
-        while (true) {
-            const { data, error } = await bucket.list(prefix, {
-                limit: pageSize,
-                offset,
-                sortBy: { column: "name", order: "asc" }
-            });
-            if (error) throw new Error(`Unable to enumerate stored files: ${error.message}`);
-            const files = [];
-            for (const entry of data || []) {
-                const key = prefix ? `${prefix}/${entry.name}` : entry.name;
-                if (entry.id == null && entry.metadata == null) await visit(key);
-                else files.push(key);
-            }
-            if (files.length) {
-                totalObjectCount += files.length;
-                await visitor(files);
-            }
-            if (!data || data.length < pageSize) break;
-            offset += data.length;
-        }
-    };
-    await visit();
-    return totalObjectCount;
-};
-
-const removeAllFiles = async (keys) => {
-    const provider = selectedProvider();
-    if (provider === "r2") {
-        for (let index = 0; index < keys.length; index += 1000) {
-            const result = await getS3Client().send(new DeleteObjectsCommand({
-                Bucket: bucketForProvider(provider),
-                Delete: { Objects: keys.slice(index, index + 1000).map((Key) => ({ Key })) }
-            }));
-            if (result.Errors?.length) {
-                throw new Error(`Unable to remove ${result.Errors.length} stored R2 object(s).`);
-            }
-        }
-        return;
-    }
-    const bucket = getSupabaseClient().storage.from(supabaseBucket);
-    for (let index = 0; index < keys.length; index += 100) {
-        const { error } = await bucket.remove(keys.slice(index, index + 100));
-        if (error) throw new Error(`Unable to remove stored files: ${error.message}`);
-    }
-};
-
-const auditStoredObjects = async ({ sampleLimit = 100, pageSize = 500 } = {}) => {
-    if (!Number.isSafeInteger(sampleLimit) || sampleLimit < 1 || sampleLimit > 1000 ||
-        !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 1000) {
-        throw new Error("Storage audit limits must be between 1 and 1,000.");
-    }
-    const provider = selectedProvider();
-    const StoredFile = require("../models/StoredFile");
-    const FileReference = require("../models/FileReference");
-    const knownKeys = new Set();
-    let untrackedCanonicalObjectCount = 0;
-    let lastId = 0;
-    while (true) {
-        const rows = await StoredFile.findAll({
-            where: {
-                provider,
-                bucket: bucketForProvider(provider),
-                id: { [Op.gt]: lastId }
-            },
-            attributes: ["id", "storageKey"],
-            order: [["id", "ASC"]],
-            limit: pageSize,
-        });
-        if (rows.length) lastId = rows[rows.length - 1].id;
-        for (const row of rows) knownKeys.add(row.storageKey);
-        if (rows.length < pageSize) break;
-    }
-
-    const canonicalKeySet = new Set();
-    const untrackedKeys = [];
-    let canonicalObjectCount = 0;
-    let stagingObjectCount = 0;
-    let legacyObjectCount = 0;
-    const objectCount = await visitStoredObjects(async (keys) => {
-        for (const key of keys) {
-            if (/^objects\/[0-9a-f]{2}\/[0-9a-f]{64}$/i.test(key)) {
-                canonicalObjectCount += 1;
-                canonicalKeySet.add(key);
-                if (!knownKeys.has(key)) {
-                    untrackedCanonicalObjectCount += 1;
-                    if (untrackedKeys.length < sampleLimit) untrackedKeys.push(key);
-                }
-            } else if (key.startsWith("staging/")) {
-                stagingObjectCount += 1;
-            } else {
-                legacyObjectCount += 1;
-            }
-        }
-    }, pageSize);
-    let missingCanonicalObjectCount = 0;
-    const missingKeys = [];
-    for (const key of knownKeys) {
-        if (!canonicalKeySet.has(key)) {
-            missingCanonicalObjectCount += 1;
-            if (missingKeys.length < sampleLimit) missingKeys.push(key);
-        }
-    }
-    const referencedFileCount = await FileReference.count({
-        distinct: true,
-        col: "fileId",
-        include: [{
-            model: StoredFile,
-            as: "file",
-            where: { provider, bucket: bucketForProvider(provider) },
-            required: true
-        }]
-    });
-    return {
-        provider,
-        bucket: bucketForProvider(provider),
-        totalObjectCount: objectCount,
-        canonicalObjectCount,
-        metadataRecordCount: knownKeys.size,
-        untrackedCanonicalObjectCount,
-        missingCanonicalObjectCount,
-        stagingObjectCount,
-        legacyObjectCount,
-        unreferencedMetadataCount: Math.max(0, knownKeys.size - referencedFileCount),
-        samples: {
-            untrackedCanonicalObjects: untrackedKeys.slice(0, sampleLimit),
-            missingCanonicalObjects: missingKeys.slice(0, sampleLimit)
-        }
-    };
-};
-
-const storeBuffer = async ({ buffer, fileName, contentType, userId }) => {
-    if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > maxProfileImageSize) {
-        throw new Error(`Files must be ${maxProfileImageSize / 1024 / 1024} MB or smaller.`);
-    }
-    if (!isImageBuffer(buffer, contentType)) {
-        throw new Error("The uploaded image contents do not match its file type.");
-    }
-    const optimizedBuffer = await optimizeImage(buffer, contentType, maxProfileImageDimension);
-    const storedFile = await persistFile({ buffer: optimizedBuffer, fileName, contentType, userId });
-    return {
-        fileUrl: `/uploads/${storedFile.storageKey}`,
-        fileName: safeFileName(fileName),
-        mimeType: storedFile.mimeType,
-        fileSize: optimizedBuffer.length,
-        storedFileId: storedFile.id
-    };
-};
-
-const storeMaterialBuffer = async ({ buffer, fileName, contentType, userId }) => {
-    if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > maxMaterialSize) {
-        throw new Error(`Files must be ${maxMaterialSize / 1024 / 1024} MB or smaller.`);
-    }
-    const metadata = await validateMaterialFile({
-        buffer,
-        originalname: fileName,
-        size: buffer.length
-    });
-    if (contentType && contentType !== metadata.mimeType) {
-        throw new Error("The uploaded file MIME type does not match its contents.");
-    }
-    let optimizedBuffer = buffer;
-    if (metadata.mimeType.startsWith("image/")) {
-        if (!isImageBuffer(buffer, metadata.mimeType)) {
-            throw new Error("The uploaded image contents do not match its file type.");
-        }
-        optimizedBuffer = await optimizeImage(buffer, metadata.mimeType, maxChatImageDimension);
-    }
-    const storedFile = await persistFile({
-        buffer: optimizedBuffer,
-        fileName,
-        contentType: metadata.mimeType,
-        userId
-    });
-    return {
-        fileUrl: `/uploads/${storedFile.storageKey}`,
-        fileName: safeFileName(fileName),
-        mimeType: storedFile.mimeType,
-        fileSize: optimizedBuffer.length,
-        storedFileId: storedFile.id
-    };
-};
-
-const storeChatBuffer = async ({ buffer, fileName, contentType, userId, mediaType }) => {
-    if (!Buffer.isBuffer(buffer) || buffer.length < 1 || buffer.length > maxChatMediaSize) {
-        throw new Error(`Files must be ${maxChatMediaSize / 1024 / 1024} MB or smaller.`);
-    }
-    const safeName = safeFileName(fileName);
-    if (mediaType === "image") {
-        if (!isImageBuffer(buffer, contentType)) {
-            throw new Error("The uploaded image contents do not match its file type.");
-        }
-    } else if (mediaType === "voice") {
-        if (!isAudioBuffer(buffer, contentType)) {
-            throw new Error("The uploaded audio contents do not match its file type.");
-        }
-    } else if (mediaType === "file") {
-        if (isDangerousChatFile(safeName, buffer)) {
-            throw new Error("Unsupported chat attachment format.");
-        }
-        const metadata = await validateMaterialFile({
-            buffer,
-            originalname: safeName,
-            size: buffer.length
-        });
-        if (contentType !== "application/octet-stream" && contentType !== metadata.mimeType) {
-            throw new Error("The uploaded file MIME type does not match its contents.");
-        }
-        contentType = metadata.mimeType;
-    } else {
-        throw new Error("Unsupported chat attachment format.");
-    }
-    const optimizedBuffer = mediaType === "image" && contentType !== "image/gif"
-        ? await optimizeImage(buffer, contentType, maxChatImageDimension)
-        : buffer;
-    const storedFile = await persistFile({
-        buffer: optimizedBuffer,
-        fileName: safeName,
-        contentType,
-        userId
-    });
-    return {
-        fileUrl: `/uploads/${storedFile.storageKey}`,
-        fileName: safeName,
-        mimeType: storedFile.mimeType,
-        fileSize: optimizedBuffer.length,
-        storedFileId: storedFile.id,
-        buffer: optimizedBuffer
-    };
+    const { error } = await getClient().storage.from(bucketName).remove([key]);
+    if (error) throw new Error(`Unable to remove stored file: ${error.message}`);
+    await StorageUploadReservation.destroy({ where: { objectKey: key } });
 };
 
 module.exports = {

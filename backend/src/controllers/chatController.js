@@ -1122,6 +1122,9 @@ exports.sendMessage = async (req, res, next) => {
                 console.error("Failed to remove rejected chat attachment:", cleanupError.message);
             }
         }
+        if (["STORAGE_UPLOAD_RESERVATION_INVALID", "STORAGE_UPLOAD_SIZE_MISMATCH"].includes(error.code)) {
+            return res.status(400).json({ message: error.message });
+        }
         return next(error);
     }
 };
@@ -1209,13 +1212,15 @@ exports.streamEvents = async (req, res, next) => {
             return;
         }
         const courseIds = await enrolledCourseIds(req.user.id);
-        res.status(200);
         res.set({
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache, no-transform",
             Connection: "keep-alive",
             "X-Accel-Buffering": "no"
         });
+        if (!chatRealtime.canSubscribe(req.user.id)) {
+            return res.status(429).json({ message: "Too many active chat streams. Close another chat connection and try again." });
+        }
         res.flushHeaders();
         const unsubscribe = chatRealtime.subscribe({
             userId: req.user.id,
@@ -1226,6 +1231,8 @@ exports.streamEvents = async (req, res, next) => {
         const heartbeat = setInterval(() => {
             if (!res.writableEnded) res.write(": keep-alive\n\n");
         }, 20000);
+        // Course membership changes are uncommon; refresh at a lower cadence
+        // to avoid a database query every five seconds for every connected student.
         const membershipRefresh = setInterval(async () => {
             try {
                 chatRealtime.updateUserCourses(req.user.id, await enrolledCourseIds(req.user.id));
@@ -1233,7 +1240,7 @@ exports.streamEvents = async (req, res, next) => {
                 console.error("Chat stream membership refresh failed:", error.message);
                 res.end();
             }
-        }, 5000);
+        }, 60_000);
         res.on("close", () => {
             clearInterval(heartbeat);
             clearInterval(membershipRefresh);

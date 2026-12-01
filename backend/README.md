@@ -207,8 +207,3 @@ private object storage for new uploads; legacy media rows remain readable from
 PostgreSQL until they are explicitly migrated. Users can stream attachments
 only after the backend rechecks their course membership or private
 conversation. Saved and hidden messages are persisted per chat profile.
-
-Configure `OPENAI_API_KEY` in the backend `.env` file to enable the AI
-assistant. The key must remain server-side; do not put it in a frontend
-`VITE_` variable or commit it to source control. The assistant uses the
-`gpt-4o-mini` model through OpenAI's API.

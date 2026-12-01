@@ -3,7 +3,6 @@ import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } 
 import API from "../services/api";
 import { appendUploadedFile } from "../services/fileUploads";
 import { useAuth } from "../hooks/useAuth";
-import AIAssistant from "../components/AIAssistant";
 import MaterialPreviewDialog from "../components/MaterialPreviewDialog";
 import RouteBackButton from "../components/RouteBackButton";
 import QuizGradingTables from "../components/QuizGradingTables";
@@ -907,7 +906,6 @@ const CourseDetail = () => {
     const canCreateAssignments = showLecturer || data.permissions?.includes("createAssignments");
     const canGradeAssignments = showLecturer || data.permissions?.includes("gradeAssignments");
     const canPostAnnouncements = showLecturer || data.permissions?.includes("postAnnouncements");
-    const lessonContent = lessons.map(l => l.content).join(" ");
 
     if (tab === "manage" && !showLecturer) {
         return <Navigate to={`/courses/${courseId}?section=materials`} replace />;
@@ -2030,10 +2028,6 @@ const CourseDetail = () => {
                             ))}</tbody>
                         </table></div>}
                 </section>
-            )}
-
-            {import.meta.env.VITE_ENABLE_AI_ASSISTANT === "true" && (
-                <AIAssistant key={course.id} courseName={course.title} lessonContent={lessonContent} />
             )}
             {previewLesson && <MaterialPreviewDialog
                 key={`${previewLesson.resourceType}-${previewLesson.id}`}

@@ -54,14 +54,11 @@ feedback, chat, and other API data all use this PostgreSQL database. No
 duplicate Supabase REST routes are needed.
 
 Use `DB_SSL=true` and a small connection pool (`DB_POOL_MAX=2`) for serverless
-instances. The backend applies its additive migrations and creates missing
-tables at startup; do not manually create application tables or use
-`sequelize.sync({ alter: true })`. A database user with schema/table creation
-and migration privileges is required for the initial deployment.
-
-Vercel initializes the database on the first API invocation in each backend
-instance, then runs the existing migrations and Sequelize sync. Allow the first
-API request after a deploy to take longer than later requests.
+instances. The API does not run database migrations or schema changes during
+normal requests. Apply schema changes once as a controlled deployment step
+with `npm run migrate:deploy`; back up the production database first. A
+database user with the required schema/table privileges is needed for this
+step.
 
 ## 2. Configure private file storage
 
@@ -110,7 +107,28 @@ The backend issues signed upload grants after checking the authenticated user's
 course role and permissions and validates uploaded content before storing its
 reference. Keep the bucket private; never expose the service-role key.
 
-## 3. Import the repository into Vercel
+## 3. Security and account provisioning
+
+- Public registration creates student accounts only. Lecturer accounts must be
+  provisioned by the University through a trusted operator workflow; existing
+  lecturer accounts can continue to sign in.
+- The backend requires Node.js 24.7 or newer. The Vercel project should use
+  Node.js 26.x. Legacy Argon2id password hashes are verified with Node's native
+  Argon2 implementation and upgraded to Bcrypt after a successful login.
+- The production preparation script moves chat RLS helper functions into the
+  non-exposed `private` schema, restricts their execution to authenticated
+  users, and limits direct Data API access to read-only chat profile/message
+  queries required by Realtime. LMS application data continues to be accessed
+  through the authenticated Express API.
+- The same preparation step adds missing foreign-key indexes, creates the
+  storage-quota reservation table, and restricts the private
+  `smartcampus-files` bucket to the documented MIME types and 20 MB maximum.
+- Back up the production database before running any production schema or
+  permission migrations. Verify the migration and test student, lecturer,
+  chat, upload, and download flows before releasing the matching application
+  revision.
+
+## 4. Import the repository into Vercel
 
 1. Push the repository to GitHub if it is not already there.
 2. In the [Vercel dashboard](https://vercel.com/dashboard), select **Add New →
@@ -121,7 +139,7 @@ reference. Keep the bucket private; never expose the service-role key.
    service from its own directory; the frontend publishes its `dist` output.
 5. Add the environment variables below before deploying, then select **Deploy**.
 
-## 4. Configure project environment variables
+## 5. Configure project environment variables
 
 In Vercel, open **Project → Settings → Environment Variables** and add the
 backend R2 variables there for **Production** (and **Preview** only if preview
@@ -151,11 +169,9 @@ Supabase Realtime only.
 | `SESSION_COOKIE_SAME_SITE` | Optional browser cookie policy; defaults to `lax`, use `none` only for cross-site HTTPS |
 | `VITE_SUPABASE_URL` | Public Supabase project URL for browser chat Realtime |
 | `VITE_SUPABASE_ANON_KEY` | Public Supabase anon/publishable key for browser chat Realtime |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Required SMTP settings for feedback and collaboration email delivery |
-| `FEEDBACK_RECIPIENT_EMAIL`, `COLLABORATION_RECIPIENT_EMAIL` | Required private recipient addresses for feedback and collaboration messages |
-| `OPENAI_API_KEY` | Optional; only needed for the AI assistant |
-| `VITE_ENABLE_AI_ASSISTANT` | Set to `true` to show the AI assistant button; leave `false` until `OPENAI_API_KEY` is configured |
-| `TENOR_API_KEY` | Required for chat GIF/sticker search |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Optional SMTP delivery for feedback and collaboration emails |
+| `FEEDBACK_RECIPIENT_EMAIL`, `COLLABORATION_RECIPIENT_EMAIL` | Optional destinations for those emails |
+| `TENOR_API_KEY` | Optional; only needed for chat GIF/sticker search |
 
 `PORT` is managed by Vercel and is not required. Do not set `VITE_API_URL` for
 this same-origin deployment. Redeploy after changing frontend environment
@@ -221,13 +237,53 @@ accommodate database initialization and external identity verification.
 ## 7. Storage behavior
 
 The PostgreSQL database is hosted by Supabase, not by Vercel. Uploaded files are
-stored in the selected private object-storage provider; PostgreSQL contains
-metadata and references, not new file bytes. Quiz document extraction and chat
-media are staged in Storage to bypass Vercel request-size limits. The backend
-deduplicates finalized objects by SHA-256 and retains legacy Supabase/local
-files as-is. Database references are removed transactionally and objects become
-eligible for cleanup only after a 30-day grace period. Run
-`npm run storage:cleanup` from `backend` only after configuring backups and
-confirming retention policy; it deletes only metadata-marked objects that have
-zero references and rechecks that condition while holding a database lock.
-This cleanup is not an always-running background task on Vercel.
+stored in the private Supabase bucket; records remain in PostgreSQL. Quiz
+document extraction and chat media are also staged in Storage to bypass the
+Vercel request-size limit. The backend removes those temporary objects after
+processing. Course materials, assignment files, and submissions remain in
+Storage until their owning records are deleted.
+
+## 8. Supabase Free storage protection
+
+SmartCampus keeps Supabase Storage as its file provider. The application
+enforces an **800 MB project-wide safety ceiling** for objects in Supabase
+Storage, leaving a buffer below the Supabase Free plan's published 1 GB storage
+allowance. The ceiling is not a promise that the entire Supabase organisation
+will remain within its free allowance: other projects in the same organisation
+can also consume quota. Review the Supabase organisation's usage page regularly.
+
+The quota check reads object sizes across **all buckets in this Supabase
+project**, then adds reserved capacity for signed uploads that have not arrived
+in Storage yet. Each unfinished upload grant temporarily reserves up to the
+bucket's 20 MB maximum, even when the browser declares a smaller file. The
+backend verifies the actual uploaded byte count against the declared size
+before accepting the file. Concurrent reservations are serialized in
+PostgreSQL to avoid simultaneous uploads consuming the same remaining
+capacity. Uploads fail closed if the quota or any existing object's size cannot
+be verified.
+
+The authenticated `GET /api/storage/usage` endpoint powers **Settings →
+Storage usage**. It shows project usage, pending upload reservations, remaining
+capacity, and the current user's files in the SmartCampus bucket. It also
+records downloads for files registered by the quota system.
+
+Pending signed uploads expire after 24 hours. SmartCampus removes expired
+staging objects when a user opens the storage-usage screen or requests another
+signed upload; cleanup is incremental and processes up to 10 expired uploads
+per request. This is request-triggered cleanup, not a separate always-running
+scheduled job.
+
+Before deploying this feature to an existing production database:
+
+1. Back up the Supabase PostgreSQL database.
+2. Run the controlled production migration from a trusted machine or CI
+   environment:
+   `cd backend && npm ci && npm run migrate:deploy`.
+3. Deploy the matching application revision.
+4. Sign in and open **Settings → Storage usage**. Confirm that it can read
+   project usage, then test a small upload and download with an authorised
+   account. Verify an unauthorised account is denied access.
+
+The `StorageUploadReservations` table is used for quota reservations and
+download counts. Keep the `smartcampus-files` bucket private and keep the
+Supabase service-role key backend-only.

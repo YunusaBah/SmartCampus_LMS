@@ -12,19 +12,17 @@
     "storage:audit": "node scripts/storage-audit.js",
     "storage:migrate-legacy": "node scripts/migrateLegacyFiles.js",
     "migrate": "node scripts/migrate.js",
-    "test": "node --test"
+    "test": "node --test",
+    "migrate:deploy": "node scripts/prepare-production.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "engines": {
-    "node": ">=18"
+    "node": ">=24.7.0"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.98.0",
-    "@aws-sdk/client-s3": "^3.1164.0",
-    "@aws-sdk/s3-request-presigner": "^3.1164.0",
     "@supabase/server": "^1.9.2",
     "@supabase/supabase-js": "^2.118.0",
     "adm-zip": "^0.6.1",

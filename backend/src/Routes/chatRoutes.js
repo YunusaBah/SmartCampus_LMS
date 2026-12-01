@@ -64,6 +64,14 @@ const mediaSearchLimiter = rateLimit({
     legacyHeaders: false,
     message: { message: "Media search is temporarily limited. Please try again shortly." }
 });
+const eventsLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    limit: 6,
+    keyGenerator: (req) => String(req.user.id),
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { message: "Chat event stream connections are temporarily limited. Please try again shortly." }
+});
 const realtimeTokenLimiter = rateLimit({
     windowMs: 60 * 1000,
     limit: 12,
@@ -91,9 +99,7 @@ const presenceStatusLimiter = rateLimit({
 
 router.use(authMiddleware, chatAccessMiddleware);
 router.get("/me", chatController.getMe);
-router.put("/presence/heartbeat", presenceHeartbeatLimiter, chatController.heartbeatPresence);
-router.get("/presence/:profileId", presenceStatusLimiter, chatController.getPresence);
-router.get("/events", chatController.streamEvents);
+router.get("/events", eventsLimiter, chatController.streamEvents);
 router.get("/realtime-token", realtimeTokenLimiter, chatController.getRealtimeToken);
 router.get("/profile/settings", chatController.getProfileSettings);
 router.get("/profile/username-availability", profileSearchLimiter, chatController.checkUsernameAvailability);

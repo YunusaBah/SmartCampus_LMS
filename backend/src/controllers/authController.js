@@ -1,7 +1,7 @@
 const { Op } = require("sequelize");
 const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
-const { sequelize } = require("../config/db");
+const { isArgon2Hash, verifyArgon2idPassword } = require("../utils/passwordHash");
 const User = require("../models/User");
 const ChatProfile = require("../models/ChatProfile");
 const ChatPresence = require("../models/ChatPresence");
@@ -284,11 +284,16 @@ const verifyGoogleCredential = async (credential) => {
 
 exports.register = async (req, res) => {
     try {
-        const { fullName, email, password, confirmPassword, role, matNumber, phone, schoolId, departmentId } = req.body;
+        const { fullName, email, password, confirmPassword, role, matNumber, phone } = req.body;
+        if (role === "lecturer") {
+            return res.status(403).json({
+                message: "Lecturer accounts must be provisioned by the University. Contact the SmartCampus support team."
+            });
+        }
+
         const normalizedName = normalizeName(fullName);
         const normalizedEmail = normalizeEmail(email);
-        if (!normalizedName || !normalizedEmail || !validatePassword(password) ||
-            !["student", "lecturer"].includes(role)) {
+        if (!normalizedName || !normalizedEmail || !validatePassword(password) || role !== "student") {
             return res.status(400).json({
                 message: "Enter a valid name, email, password (12-128 characters), and account type."
             });
@@ -369,8 +374,13 @@ exports.register = async (req, res) => {
 
 exports.googleRegister = async (req, res) => {
     try {
-        const { credential, role, fullName, matNumber, phone, schoolId, departmentId } = req.body;
-        if (!["student", "lecturer"].includes(role)) {
+        const { credential, role, fullName, matNumber, phone } = req.body;
+        if (role === "lecturer") {
+            return res.status(403).json({
+                message: "Lecturer accounts must be provisioned by the University. Contact the SmartCampus support team."
+            });
+        }
+        if (role !== "student") {
             return res.status(400).json({ message: "Choose a valid account type" });
         }
 
@@ -508,28 +518,27 @@ exports.login = async (req, res) => {
             return res.status(401).json({ message: "Invalid email or password" });
         }
         if (!user.passwordLoginEnabled) {
-            await recordSecurityEvent({ userId: user.id, eventType: "login_failed", req });
-            return res.status(401).json({ message: "Invalid email or password" });
+            return res.status(401).json({ message: "This account signs in with Google. Continue with Google to log in." });
         }
 
-        const isMatch = await verifyPassword(password, user.password);
+        const argon2Password = isArgon2Hash(user.password);
+        const isMatch = argon2Password
+            ? await verifyArgon2idPassword(password, user.password)
+            : await bcrypt.compare(password, user.password);
 
         if (!isMatch) {
-            await recordSecurityEvent({
-                userId: user.id,
-                eventType: "login_failed",
-                req,
-                metadata: { reason: "invalid_credentials" }
-            });
             return res.status(401).json({ message: "Invalid email or password" });
         }
 
-        if (needsRehash(user.password)) {
-            user.password = await hashPassword(password);
-            await user.save();
+        // Upgrade legacy Argon2id hashes to the current Bcrypt format after a
+        // successful login. This avoids changing a user's password or forcing
+        // a reset while ensuring all subsequent logins use one supported format.
+        if (argon2Password) {
+            user.password = await bcrypt.hash(password, 10);
+            await user.save({ fields: ["password"] });
         }
-        await recordSecurityEvent({ userId: user.id, eventType: "login_succeeded", req });
-        return issueSession(user, req, res);
+
+        return issueSession(user, res);
 
     } catch (error) {
         console.error("Login failed:", error.name);

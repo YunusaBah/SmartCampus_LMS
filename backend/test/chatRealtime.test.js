@@ -69,39 +69,29 @@ test("private events target the selected profile and removed course membership s
     closeFormerMember();
 });
 
-test("presence reports online on the first connection and offline after the last closes", () => {
-    const first = captureStream();
-    const observer = captureStream();
-    const closeObserver = subscribe({
-        userId: 9302,
-        profileId: "presence-observer",
-        courseIds: [31],
-        response: observer
-    });
-    const closeFirst = subscribe({
+test("a user is capped at three concurrent event streams and can reconnect after closing one", () => {
+    const streams = [captureStream(), captureStream(), captureStream(), captureStream()];
+    const close = streams.slice(0, 3).map((stream, index) => subscribe({
         userId: 9301,
-        profileId: "presence-first",
+        profileId: "profile-capped",
         courseIds: [31],
-        response: first
-    });
-    const closeSecond = subscribe({
+        response: stream
+    }));
+    assert.ok(close.every((unsubscribe) => typeof unsubscribe === "function"));
+    assert.equal(subscribe({
         userId: 9301,
-        profileId: "presence-first",
+        profileId: "profile-capped",
         courseIds: [31],
-        response: captureStream()
+        response: streams[3]
+    }), null);
+    close[0]();
+    const reconnect = subscribe({
+        userId: 9301,
+        profileId: "profile-capped",
+        courseIds: [31],
+        response: streams[3]
     });
-
-    assert.ok(observer.events.some((event) =>
-        event.includes('"profileId":"presence-first","online":true')
-    ));
-    closeFirst();
-    assert.ok(!observer.events.some((event) =>
-        event.includes('"profileId":"presence-first","online":false')
-    ));
-    closeSecond();
-    assert.ok(observer.events.some((event) =>
-        event.includes('"profileId":"presence-first","online":false')
-    ));
-
-    closeObserver();
+    assert.equal(typeof reconnect, "function");
+    close.slice(1).forEach((unsubscribe) => unsubscribe());
+    reconnect();
 });

@@ -532,85 +532,33 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
     }, [privateChatKey, privateChatProfileId]);
 
     useEffect(() => {
-        if (!open || !activeChat || activeChat.type !== "private" || !profile) return undefined;
-        let mounted = true;
-        const checkPresence = async () => {
-            try {
-                const response = await API.get(`/chat/presence/${encodeURIComponent(activeChat.id)}`, {
-                    skipOfflineCache: true
-                });
-                if (!mounted) return;
-                setOnlineProfiles((current) => {
-                    const next = new Set(current);
-                    if (response.data.online) next.add(activeChat.id);
-                    else next.delete(activeChat.id);
-                    return next;
-                });
-            } catch (requestError) {
-                if (!mounted) return;
-                setOnlineProfiles((current) => {
-                    const next = new Set(current);
-                    next.delete(activeChat.id);
-                    return next;
-                });
-                if (requestError.response?.status >= 500) {
-                    console.warn("Could not refresh chat presence:", requestError.message);
-                }
-            }
-        };
-        checkPresence();
-        const timer = window.setInterval(checkPresence, 3000);
-        return () => {
-            mounted = false;
-            window.clearInterval(timer);
-        };
-    }, [activeChat, open, profile]);
+        // The live stream is only needed while the chat panel is actively open.
+        // Keeping it alive for every signed-in user creates unnecessary long-lived
+        // serverless invocations, even when the chat UI is closed.
+        if (!open || !profile) return undefined;
 
-    useEffect(() => {
-        if (!profile) return undefined;
-        let active = true;
-        const sendHeartbeat = async () => {
-            if (!navigator.onLine || !active) return;
-            try {
-                await API.put("/chat/presence/heartbeat", {}, { skipOfflineCache: true });
-            } catch (requestError) {
-                if (active && navigator.onLine) {
-                    console.warn("Chat presence heartbeat failed:", requestError.message);
-                }
-            }
-        };
-        const onOnline = () => { sendHeartbeat(); };
-        sendHeartbeat();
-        const timer = window.setInterval(sendHeartbeat, 10000);
-        window.addEventListener("online", onOnline);
-        return () => {
-            active = false;
-            window.clearInterval(timer);
-            window.removeEventListener("online", onOnline);
-        };
-    }, [profile]);
-
-    useEffect(() => {
-        if (!profile) return undefined;
-        const controller = new AbortController();
+        let disposed = false;
+        let activeController = null;
         const pause = (delay) => new Promise((resolve) => window.setTimeout(resolve, delay));
-        const consumeEvents = async () => {
+
+        const consumeEvents = async (connection) => {
             let retryDelay = 1000;
-            while (!controller.signal.aborted) {
+            while (!disposed && !connection.signal.aborted) {
+                const connectedAt = Date.now();
                 try {
                     const response = await fetch(`${API.defaults.baseURL}/chat/events`, {
-                        credentials: "include",
-                        signal: controller.signal
+                        headers: { Authorization: `Bearer ${localStorage.getItem("token") || ""}` },
+                        signal: connection.signal
                     });
                     if (!response.ok || !response.body) {
                         if (response.status === 401) throw new Error("Your chat session expired. Please sign in again.");
                         throw new Error("Chat connection is unavailable.");
                     }
-                    retryDelay = 1000;
+
                     const reader = response.body.getReader();
                     const decoder = new TextDecoder();
                     let buffer = "";
-                    while (!controller.signal.aborted) {
+                    while (!connection.signal.aborted) {
                         const { value, done } = await reader.read();
                         if (done) break;
                         buffer += decoder.decode(value, { stream: true });
@@ -642,10 +590,11 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
                                     loadMessages(chat, true).then(() => refresh()).catch((requestError) => {
                                         setError(serviceErrorMessage(requestError, "Unable to update chat status."));
                                     });
+                                } else {
+                                    refresh().catch((requestError) => {
+                                        setError(requestError.response?.data?.message || "Unable to update unread messages.");
+                                    });
                                 }
-                                else refresh().catch((requestError) => {
-                                    setError(serviceErrorMessage(requestError, "Unable to update unread messages."));
-                                });
                             } else if (event === "typing") {
                                 const chat = currentChatRef.current;
                                 const belongsToActive = chat?.type === "course"
@@ -688,17 +637,52 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
                             }
                         }
                     }
-                } catch (requestError) {
-                    if (controller.signal.aborted) break;
-                    setError(serviceErrorMessage(requestError, "Chat connection was interrupted. Reconnecting…"));
+
+                    if (disposed || connection.signal.aborted) break;
+                    // A healthy stream can be closed by the serverless runtime after
+                    // its configured maximum duration. Back off on short disconnects
+                    // rather than immediately creating another invocation.
+                    retryDelay = Date.now() - connectedAt >= 30_000
+                        ? 1000
+                        : Math.min(retryDelay * 2, 30_000);
                     await pause(retryDelay);
-                    retryDelay = Math.min(retryDelay * 2, 10000);
+                } catch (requestError) {
+                    if (disposed || connection.signal.aborted) break;
+                    setError(requestError.message || "Chat connection was interrupted.");
+                    retryDelay = Date.now() - connectedAt >= 30_000
+                        ? 1000
+                        : Math.min(retryDelay * 2, 30_000);
+                    await pause(retryDelay);
                 }
             }
         };
-        consumeEvents();
+
+        const startConnection = () => {
+            if (disposed || document.visibilityState !== "visible" || activeController) return;
+            const connection = new AbortController();
+            activeController = connection;
+            consumeEvents(connection).finally(() => {
+                if (activeController === connection) activeController = null;
+            });
+        };
+
+        const stopConnection = () => {
+            if (!activeController) return;
+            activeController.abort();
+            activeController = null;
+        };
+
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === "visible") startConnection();
+            else stopConnection();
+        };
+
+        startConnection();
+        document.addEventListener("visibilitychange", handleVisibilityChange);
         return () => {
-            controller.abort();
+            disposed = true;
+            stopConnection();
+            document.removeEventListener("visibilitychange", handleVisibilityChange);
         };
     }, [open, profile, loadMessages, refresh]);
 
@@ -855,12 +839,31 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
 
     useEffect(() => {
         if (!open || !profile || activeChat) return undefined;
-        const interval = window.setInterval(() => {
-            refresh().catch((requestError) => {
-                setError(serviceErrorMessage(requestError, "Unable to refresh chat list."));
-            });
-        }, 12000);
-        return () => window.clearInterval(interval);
+
+        let refreshing = false;
+        const refreshWhenVisible = async () => {
+            if (document.visibilityState !== "visible" || refreshing) return;
+            refreshing = true;
+            try {
+                await refresh();
+            } catch (requestError) {
+                setError(requestError.response?.data?.message || "Unable to refresh chat list.");
+            } finally {
+                refreshing = false;
+            }
+        };
+
+        // Realtime events normally update the list; this is a low-frequency
+        // fallback for missed events and is paused while the tab is backgrounded.
+        const interval = window.setInterval(refreshWhenVisible, 60_000);
+        const handleVisibilityChange = () => {
+            if (document.visibilityState === "visible") refreshWhenVisible();
+        };
+        document.addEventListener("visibilitychange", handleVisibilityChange);
+        return () => {
+            window.clearInterval(interval);
+            document.removeEventListener("visibilitychange", handleVisibilityChange);
+        };
     }, [open, profile, activeChat, refresh]);
 
     useEffect(() => {
