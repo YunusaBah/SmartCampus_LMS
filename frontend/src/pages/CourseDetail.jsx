@@ -906,7 +906,6 @@ const CourseDetail = () => {
     const canCreateAssignments = showLecturer || data.permissions?.includes("createAssignments");
     const canGradeAssignments = showLecturer || data.permissions?.includes("gradeAssignments");
     const canPostAnnouncements = showLecturer || data.permissions?.includes("postAnnouncements");
-    const lessonContent = lessons.map(l => l.content).join(" ");
 
     if (tab === "manage" && !showLecturer) {
         return <Navigate to={`/courses/${courseId}?section=materials`} replace />;
