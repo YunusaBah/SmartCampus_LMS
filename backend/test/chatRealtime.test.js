@@ -68,3 +68,30 @@ test("private events target the selected profile and removed course membership s
     closeRecipient();
     closeFormerMember();
 });
+
+test("a user is capped at three concurrent event streams and can reconnect after closing one", () => {
+    const streams = [captureStream(), captureStream(), captureStream(), captureStream()];
+    const close = streams.slice(0, 3).map((stream, index) => subscribe({
+        userId: 9301,
+        profileId: "profile-capped",
+        courseIds: [31],
+        response: stream
+    }));
+    assert.ok(close.every((unsubscribe) => typeof unsubscribe === "function"));
+    assert.equal(subscribe({
+        userId: 9301,
+        profileId: "profile-capped",
+        courseIds: [31],
+        response: streams[3]
+    }), null);
+    close[0]();
+    const reconnect = subscribe({
+        userId: 9301,
+        profileId: "profile-capped",
+        courseIds: [31],
+        response: streams[3]
+    });
+    assert.equal(typeof reconnect, "function");
+    close.slice(1).forEach((unsubscribe) => unsubscribe());
+    reconnect();
+});
