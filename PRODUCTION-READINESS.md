@@ -1,7 +1,7 @@
 # SmartCampus production-readiness assessment
 
 **Assessment date:** 2026-12-01  
-**Repository baseline:** `main` at `21e1fe9b2e8cccad7e3477329f8b58f76f3630a8`  
+**Repository baseline:** `main` at `283ed73fb9ff8b9752177bf8156f31b8e7a377ce`  
 **Supabase project:** `YunusaBah_SmartCampus_LMS` (`aodrmsplhwajbcbjexth`)  
 **Vercel project:** `smartcampus`
 
@@ -235,3 +235,117 @@ No production writes, migrations, permission changes, uploads, or load tests
 were performed. No secrets were retrieved. Production pen-testing, actual
 restore validation, live Storage authorization testing, and production
 concurrency testing remain outstanding.
+
+
+## Follow-up audit — 2026-12-01 (02:40 UTC)
+
+This follow-up rechecked the repository, live Supabase project, Vercel project,
+deployment metadata, environment-variable names (without decrypting secrets),
+GitHub Actions, and the available provider logs.
+
+### Current evidence
+
+| Check | Latest evidence | Result |
+|---|---|---|
+| Repository | `main` baseline `283ed73fb9ff8b9752177bf8156f31b8e7a377ce` | Current source reviewed |
+| GitHub CI | Run `46554485792` on the baseline commit | Backend tests, backend npm audit, frontend npm audit, lint, and Vite production build all passed |
+| Supabase project | Active/healthy; PostgreSQL 17.11 | Database reachable |
+| Supabase health advisor | No health findings returned | Pass for the checks that ran |
+| Supabase security advisor | Four public SECURITY DEFINER function findings; 44 RLS-enabled tables without policies | Not cleared |
+| Supabase performance advisor | 6 RLS initialization-plan warnings; 24 unindexed foreign keys; 33 unused-index notices | Optimization work remains |
+| Application migration history | 44 rows; latest applied timestamp 2026-11-08 01:54 UTC | Behind current source |
+| Storage quota schema | `public."StorageUploadReservations"` absent | Upload quota flow is not ready |
+| Storage bucket | Private; 20 MB limit; MIME allowlist is NULL; 0 objects | Bucket hardening incomplete |
+| Vercel project | `live: false` | Not confirmed live |
+| Vercel production deployment | READY, but commit `3e0e44fcf132a3a106ab06bd161b326bcdd0991b` | Behind reviewed source |
+| Vercel runtime error clusters | No clusters returned for the last 7 days | No observed clusters; not proof of uptime |
+| Vercel request logs | No logs in the most recent 30-minute query; Hobby retention prevented a 24-hour log query | Traffic and runtime health cannot be inferred |
+| Supabase logs | 24-hour query found 41 workflow, 28 PgBouncer, 19 Postgres, 14 Edge, 9 Storage, 7 Realtime, and 7 PostgREST records; no `event_message` rows matched error/fatal/exception text | Limited log sample; not a full application error audit |
+
+The project lists `smartcampus-navy.vercel.app` and
+`smartcampus-yunusa-bah.vercel.app`; only the former was returned as a
+verified production domain by the current domain query. The Vercel project
+continues to report `live: false`, and its GitHub deployment status points to
+Vercel's blocked-account guidance. A READY deployment record is not the same
+as an active production site. The public health endpoints could not be
+verified from this environment, so no live health PASS is claimed.
+
+### More precise database security interpretation
+
+All 49 public tables have RLS enabled, but only 6 public RLS policies were
+found; 44 tables have no policy. The database also has broad `anon` and
+`authenticated` table grants and permissive default privileges for new
+public-schema objects. With RLS enabled and no matching policy, normal
+Data-API row access is denied; the grants are still not least-privilege and
+must be corrected. No blanket policies should be added to LMS tables:
+the intended design is backend-only access for LMS data, with narrowly
+granted Realtime reads for chat.
+
+The four public SECURITY DEFINER functions are:
+`rls_auto_enable()`,
+`smartcampus_chat_can_access_course(...)`,
+`smartcampus_chat_can_view_profile(...)`, and
+`smartcampus_chat_profiles_share_course(...)`.
+The `ensure_rls` PostgreSQL event trigger invokes `rls_auto_enable()`.
+The database confirms that both `anon` and `authenticated` have EXECUTE
+privileges on that function. The repository's chat-security preparation
+revokes public execution, moves the three chat helpers into `private`, and
+revokes broad public table/sequence grants. This has not been run against
+production because the backup gate remains open.
+
+The Storage bucket has no Storage RLS policies. The current design uses a
+backend-only service-role client to create signed upload grants and to serve
+authorized private downloads; that design is not equivalent to a verified
+end-to-end authorization test. Keep the bucket private and never expose the
+service-role key to Vite.
+
+### Migration runner review
+
+The production-preparation script runs the repository's custom idempotent
+migration routine, then calls `sequelize.sync()`, then applies chat security.
+The Vercel request handler itself only initializes a database connection; it
+does not run migrations on requests. Do not use automatic sync as a substitute
+for an audited migration plan. The missing storage quota, foreign-key-index,
+and bucket MIME steps are handled by the repository migration routine, but
+they have not been applied to production. The script's sync behavior and
+complete schema diff must be reviewed before the production run.
+
+The missing quota table is a functional blocker for signed upload reservations:
+the current code queries `StorageUploadReservations` during upload/quota
+operations. Avoid testing uploads against production until the schema has
+been brought up to date and the signed-upload flow has been tested in staging.
+
+### AI remains deferred
+
+The source tree reviewed for this follow-up contained no frontend AI assistant
+component or active AI route. It did contain stale AI setup documentation,
+an unused `@anthropic-ai/sdk` backend dependency, and Vercel environment
+configuration for `VITE_ENABLE_AI_ASSISTANT` and `OPENAI_API_KEY`.
+The Vercel flag has now been set to `false`, and the unused OpenAI key value
+has been cleared without retrieving it. PR #16 removes the unused SDK and
+stale AI setup instructions; it is awaiting CI at the time of this update.
+Do not reintroduce AI functionality as part of this production-readiness work.
+
+### Actions still blocked by the backup/recovery gate
+
+No production database writes, migrations, privilege changes, storage changes,
+or data changes were made during this follow-up. No database export or restore
+was available to verify. Therefore:
+
+1. Create an encrypted PostgreSQL export and validate the archive.
+2. Store the archive off-provider and retain its SHA-256 digest.
+3. Export Storage object bytes separately when objects exist (the bucket
+   contained zero objects during this audit).
+4. Test a restore into an isolated staging database.
+5. Run the reviewed migrations and chat-security preparation during a
+   maintenance window.
+6. Verify migration markers, the reservation table, bucket MIME allowlist,
+   function grants, table grants, and advisors.
+7. Run signed-upload/download authorization tests and real PostgreSQL
+   concurrency tests in staging.
+8. Restore Vercel access without upgrading the plan, deploy the approved
+   source SHA, verify the exact production SHA, and pass both health endpoints.
+
+**Release decision remains NO-GO for a larger UTG cohort.** The source CI
+passes, but production database hardening, backup/restore, storage validation,
+and an active Vercel production deployment are still unverified.
