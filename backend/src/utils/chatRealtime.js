@@ -4,6 +4,8 @@ const presence = new Map();
 // Limit each user to a small number of simultaneous SSE streams per process.
 const MAX_STREAMS_PER_USER = 3;
 
+const canSubscribe = (userId) => (subscribers.get(userId) || []).length < MAX_STREAMS_PER_USER;
+
 const writeEvent = (response, type, data) => {
     if (response.writableEnded || response.destroyed) return;
     response.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -107,4 +109,4 @@ const updateUserCourses = (userId, courseIds) => {
     }
 };
 
-module.exports = { subscribe, updateUserCourses, publishCourse, publishProfiles };
+module.exports = { subscribe, canSubscribe, updateUserCourses, publishCourse, publishProfiles };
