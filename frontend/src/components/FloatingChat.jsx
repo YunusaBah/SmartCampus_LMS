@@ -542,6 +542,8 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
         const pause = (delay) => new Promise((resolve) => window.setTimeout(resolve, delay));
 
         const consumeEvents = async (connection) => {
+            // Keep the retry delay across attempts so repeated short failures
+            // back off instead of restarting at one second on every loop.
             let retryDelay = 1000;
             while (!disposed && !connection.signal.aborted) {
                 const connectedAt = Date.now();
@@ -643,14 +645,14 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
                     // its configured maximum duration. Back off on short disconnects
                     // rather than immediately creating another invocation.
                     retryDelay = Date.now() - connectedAt >= 30_000
-                        ? 1000
+                        ? 15_000
                         : Math.min(retryDelay * 2, 30_000);
                     await pause(retryDelay);
                 } catch (requestError) {
                     if (disposed || connection.signal.aborted) break;
                     setError(requestError.message || "Chat connection was interrupted.");
                     retryDelay = Date.now() - connectedAt >= 30_000
-                        ? 1000
+                        ? 15_000
                         : Math.min(retryDelay * 2, 30_000);
                     await pause(retryDelay);
                 }
@@ -855,7 +857,7 @@ const FloatingChat = ({ initialOpen = false, initialShare = null }) => {
 
         // Realtime events normally update the list; this is a low-frequency
         // fallback for missed events and is paused while the tab is backgrounded.
-        const interval = window.setInterval(refreshWhenVisible, 60_000);
+        const interval = window.setInterval(refreshWhenVisible, 180_000);
         const handleVisibilityChange = () => {
             if (document.visibilityState === "visible") refreshWhenVisible();
         };
