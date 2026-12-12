@@ -52,9 +52,10 @@ This runbook does not claim that the current production environment has been tes
 SmartCampus uses event-driven chat updates where Realtime is configured. The polling intervals below are fallback checks, not the primary notification mechanism:
 
 - The server chat SSE connection is opened only while the chat panel is open and the browser tab is visible. It is aborted when the panel closes or the tab is backgrounded.
-- The browser applies exponential backoff when a chat event stream disconnects, so an immediately closed stream cannot trigger a tight reconnect loop.
-- Server-side course-membership refresh for an active SSE connection runs every 60 seconds instead of every 5 seconds.
-- The chat-list fallback refresh runs every 60 seconds instead of every 12 seconds and pauses while the page is hidden.
+- The browser keeps exponential retry backoff across reconnect attempts; a healthy stream that closes is retried after 15 seconds rather than immediately.
+- Each SSE connection is closed cleanly after 240 seconds, before the observed 300-second runtime timeout.
+- Server-side course-membership refresh for an active SSE connection runs every 180 seconds instead of every 60 seconds.
+- The chat-list fallback refresh runs every 180 seconds instead of every 60 seconds and pauses while the page is hidden.
 - The private lecturer/student inbox fallback refresh runs every 60 seconds instead of every 10 seconds, skips hidden/offline tabs, and prevents overlapping requests.
 - The shared stale-cache refresh fallback runs every 60 seconds instead of every 30 seconds and dispatches refresh events only while the page is visible and online.
 
