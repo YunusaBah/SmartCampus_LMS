@@ -1240,10 +1240,16 @@ exports.streamEvents = async (req, res, next) => {
                 console.error("Chat stream membership refresh failed:", error.message);
                 res.end();
             }
-        }, 60_000);
+        }, 180_000);
+        // Close the stream before the platform's hard function-duration limit.
+        // The client reconnects with backoff, avoiding a 300-second timeout.
+        const streamLifetime = setTimeout(() => {
+            if (!res.writableEnded) res.end();
+        }, 240_000);
         res.on("close", () => {
             clearInterval(heartbeat);
             clearInterval(membershipRefresh);
+            clearTimeout(streamLifetime);
             unsubscribe();
         });
     } catch (error) {
